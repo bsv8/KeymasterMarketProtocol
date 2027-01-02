@@ -7,7 +7,7 @@ Keymaster 市场目录读取协议。市场决定收录哪些发布，App 作者
 
 ## 共用编解码库
 
-Go 与 TS 各提供目录层校验流程：JSON 解析、每项渠道结构、双渠道公钥与版本一致性、按验签公钥去重，任一条目无效使整份响应无效。发布签名、规范 URL 与展示字段的真值规则由产品侧注入的验证器复用现有实现，本库不重实现发布证明格式。
+Go 与 TS 各提供目录层校验流程：JSON 解析、每项渠道结构、双渠道公钥、签名名称与版本一致性、按验签公钥与签名名称去重，任一条目无效使整份响应无效。发布签名、规范 URL 与展示字段的真值规则由产品侧注入的验证器复用现有实现，本库不重实现发布证明格式。
 
 - Go：`DecodeDirectory(raw, verifyURL, verifyFiles)`（module `github.com/bsv8/KeymasterMarketProtocol`）
 - TS：`decodeDirectory(raw, verifyUrl, verifyFiles)`（package `keymaster-market-protocol`，入口 `dist/index.js`）

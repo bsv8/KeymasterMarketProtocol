@@ -2,14 +2,16 @@
  * KeymasterMarketProtocol v1 目录读取与校验。
  *
  * 库负责目录传输层的完整校验流程：JSON 解析、每项渠道结构、逐渠道调用
- * 注入的验证器完成发布证明解码与验签、双渠道公钥与版本一致性、按验签
- * 公钥去重。发布签名、规范 URL 与展示字段的真值规则由产品侧注入的验证
+ * 注入的验证器完成发布证明解码与验签、双渠道公钥、签名名称与版本一致性、按验签
+ * 公钥和签名名称去重。发布签名、规范 URL 与展示字段的真值规则由产品侧注入的验证
  * 器复用现有实现；本库不重实现发布证明格式。
  *
  * 任一条目无效使整份响应无效；只有完整通过校验的响应才能作为当前清单。
  */
 
 export interface VerifiedPublication {
+  entrySeedHashHex?:string;
+  manifestSeedHashHex?:string;
   appPublicKeyHex: string;
   appVersion: string;
   /** 展示资料从证明读出；组合发布允许两个渠道的展示不同。 */
@@ -39,11 +41,12 @@ export interface UrlEntry {
   iconUrl: string;
 }
 
-/** 目录提供的 Files 渠道。indexseedhashhex 是完整入口的定位值。 */
+/** 目录提供的 Files 渠道。entrySeedHashHex 是完整入口的定位值。 */
 export interface FilesEntry {
   publication: string;
   publicationId: string;
-  indexseedhashhex: string;
+  entrySeedHashHex: string;
+  manifestSeedHashHex:string;
   name: string;
   description: string;
   iconUrl: string;
@@ -63,12 +66,12 @@ export interface AppEntry {
 const SEEDHEX_PATTERN = /^[0-9a-f]{64}$/;
 
 /**
- * 校验一整份目录响应并返回按公钥排序的条目清单。apps 必填且为数组；
+ * 校验一整份目录响应并返回按公钥及名称排序的条目清单。apps 必填且为数组；
  * `{"apps":[]}` 是合法空目录。每项至少一个渠道、每渠道最多一项；字段
- * 缺席表示该发布没有由此目录提供的对应渠道。双渠道各自验签且公钥、版本
- * 必须一致；两个证明允许不同。按验签公钥去重；重复公钥、缺字段、类型
+ * 缺席表示该发布没有由此目录提供的对应渠道。双渠道各自验签且公钥、签名名称、版本
+ * 必须一致；两个证明允许不同。按验签公钥与签名名称去重；重复身份、缺字段、类型
  * 错误、无效渠道、验签失败、截断或解析失败使整份响应无效。消费者不按
- * 条目数组顺序决定生效；返回清单已按公钥稳定排序。
+ * 条目数组顺序决定生效；返回清单已按公钥及名称稳定排序。
  */
 export function decodeDirectory(
   raw: string,
@@ -91,11 +94,21 @@ export function decodeDirectory(
   const out: AppEntry[] = [];
   for (const item of record.apps) {
     const entry = decodeAppItem(item, verifyUrl, verifyFiles);
-    if (seen.has(entry.appPublicKeyHex)) throw new Error(`duplicate App public key ${entry.appPublicKeyHex}`);
-    seen.add(entry.appPublicKeyHex);
+    if (!entry.name) throw new Error("missing verified identity");
+    const id = JSON.stringify([entry.appPublicKeyHex,entry.name]);
+    if (seen.has(id)) throw new Error(`duplicate App identity ${entry.appPublicKeyHex}`);
+    seen.add(id);
     out.push(entry);
   }
-  out.sort((a, b) => (a.appPublicKeyHex < b.appPublicKeyHex ? -1 : a.appPublicKeyHex > b.appPublicKeyHex ? 1 : 0));
+  out.sort((a,b) => {
+    if (a.appPublicKeyHex!==b.appPublicKeyHex) return a.appPublicKeyHex<b.appPublicKeyHex?-1:1;
+    const left=Array.from(a.name),right=Array.from(b.name);
+    for(let i=0;i<Math.min(left.length,right.length);i++){
+      const diff=left[i]!.codePointAt(0)!-right[i]!.codePointAt(0)!;
+      if(diff) return diff;
+    }
+    return left.length-right.length;
+  });
   return out;
 }
 
@@ -130,15 +143,16 @@ function decodeAppItem(item: unknown, verifyUrl: UrlVerifier, verifyFiles: Files
   if (record.files !== undefined) {
     if (record.files === null || typeof record.files !== "object" || Array.isArray(record.files)) throw new Error("files channel invalid");
     const files = record.files as Record<string, unknown>;
-    if (Object.keys(files).sort().join(",") !== "indexseedhashhex,publication") {
-      throw new Error("files channel fields invalid");
-    }
-    if (typeof files.publication !== "string" || !files.publication) throw new Error("files publication required");
-    if (typeof files.indexseedhashhex !== "string" || !SEEDHEX_PATTERN.test(files.indexseedhashhex)) {
-      throw new Error("files indexseedhashhex invalid");
-    }
-    const verified = wrapVerify(() => verifyFiles(files.publication as string), "files publication invalid");
+    if (Object.keys(files).sort().join(",") !== "applicationManifestB64,entrySeedHashHex,manifestSeedHashHex" ||
+        typeof files.applicationManifestB64!=="string" || !files.applicationManifestB64 ||
+        typeof files.entrySeedHashHex!=="string" || !SEEDHEX_PATTERN.test(files.entrySeedHashHex) ||
+        typeof files.manifestSeedHashHex!=="string" || !SEEDHEX_PATTERN.test(files.manifestSeedHashHex))
+      throw new Error("invalid Files locator");
+    const verified=wrapVerify(()=>verifyFiles(files.applicationManifestB64 as string),"files publication invalid");
+    if (verified.manifestSeedHashHex!==files.manifestSeedHashHex || verified.entrySeedHashHex!==files.entrySeedHashHex)
+      throw new Error("Files hash mismatch");
     if (entry.url) {
+      if (verified.name !== entry.name) throw new Error("channel name mismatch");
       if (verified.appPublicKeyHex !== entry.appPublicKeyHex) throw new Error("channel App public key mismatch");
       if (verified.appVersion !== entry.appVersion) throw new Error("channel appVersion mismatch");
     } else {
@@ -149,9 +163,9 @@ function decodeAppItem(item: unknown, verifyUrl: UrlVerifier, verifyFiles: Files
       entry.iconUrl = verified.iconUrl;
     }
     entry.files = {
-      publication: files.publication as string,
+      publication: files.applicationManifestB64,
       publicationId: verified.publicationId,
-      indexseedhashhex: files.indexseedhashhex as string,
+      entrySeedHashHex: files.entrySeedHashHex, manifestSeedHashHex:files.manifestSeedHashHex,
       name: verified.name,
       description: verified.description,
       iconUrl: verified.iconUrl,
